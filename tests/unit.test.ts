@@ -29,6 +29,13 @@ describe('SubscriptionRegistry', () => {
     expect(subscribers3.size).toBe(0);
   });
 
+  it('should not expose internal subscriber sets', () => {
+    registry.subscribe('discord://guilds', 'session-1');
+    const subs = registry.getSubscribers('discord://guilds');
+    subs.add('session-hack');
+    expect(registry.getSubscribers('discord://guilds').has('session-hack')).toBe(false);
+  });
+
   it('should unsubscribe all for a session', () => {
     registry.subscribe('discord://guilds', 'session-1');
     registry.subscribe('discord://guild/123/info', 'session-1');

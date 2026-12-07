@@ -10,168 +10,206 @@ import {
   UnsubscribeRequestSchema,
   ListResourceTemplatesRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { 
-  DiscordSource, 
-  DiscordEventPayload 
+import {
+  DiscordSource,
+  DiscordEventPayload,
 } from "../discord/interface.js";
 import { SubscriptionRegistry } from "./registry.js";
 import { z } from "zod";
-import * as dotenv from "dotenv";
+import * as http from "http";
+import type { IncomingMessage, ServerResponse } from "http";
+import { randomUUID } from "crypto";
 
-dotenv.config();
+const SERVER_NAME = "discord-mcp-server";
+const SERVER_VERSION = "1.0.0";
+const HTTP_PATH = "/mcp";
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 export class DiscordMcpServer {
-  private server: Server;
   private discord: DiscordSource;
   private registry: SubscriptionRegistry;
   private isMock: boolean;
+  /** sessionId -> MCP server instance (one per connected client session). */
+  private servers = new Map<string, Server>();
 
   constructor(discord: DiscordSource, isMock: boolean = false) {
     this.discord = discord;
     this.isMock = isMock;
     this.registry = new SubscriptionRegistry();
-
-    this.server = new Server(
-      {
-        name: "discord-mcp-server",
-        version: "1.0.0",
-      },
-      {
-        capabilities: {
-          tools: {},
-          resources: {
-            subscribe: true,
-            listChanged: true,
-          },
-        },
-      }
-    );
-
-    this.setupToolHandlers();
-    this.setupResourceHandlers();
-    this.setupSubscriptionHandlers();
     this.setupDiscordListeners();
   }
 
+  // ---------------------------------------------------------------- sessions
+
+  private createServer(sessionId: string): Server {
+    const server = new Server(
+      { name: SERVER_NAME, version: SERVER_VERSION },
+      {
+        capabilities: {
+          tools: {},
+          // The resource list itself is static; per-resource content changes
+          // are signalled via notifications/resources/updated.
+          resources: {
+            subscribe: true,
+          },
+        },
+      },
+    );
+
+    this.registerToolHandlers(server);
+    this.registerResourceHandlers(server, sessionId);
+    this.servers.set(sessionId, server);
+    return server;
+  }
+
+  private cleanupSession(sessionId: string) {
+    const server = this.servers.get(sessionId);
+    this.servers.delete(sessionId);
+    this.registry.unsubscribeAll(sessionId);
+    if (server) {
+      server.close().catch(() => {
+        /* session already closed */
+      });
+    }
+  }
+
+  private async sendToSession(
+    sessionId: string,
+    notification: { method: string; params?: Record<string, unknown> },
+  ) {
+    const server = this.servers.get(sessionId);
+    if (!server) return;
+    try {
+      await server.notification(notification as any);
+    } catch (error: any) {
+      console.error(`[MCP] Failed to notify session ${sessionId}: ${error.message}`);
+    }
+  }
+
+  // ------------------------------------------------------- Discord event fan-out
+
   private setupDiscordListeners() {
-    this.discord.on('messageCreate', (event) => this.handleDiscordEvent(event));
-    this.discord.on('messageUpdate', (event) => this.handleDiscordEvent(event));
-    this.discord.on('messageDelete', (event) => this.handleDiscordEvent(event));
-    this.discord.on('messageReactionAdd', (event) => this.handleDiscordEvent(event));
-    this.discord.on('messageReactionRemove', (event) => this.handleDiscordEvent(event));
-    this.discord.on('typingStart', (event) => this.handleDiscordEvent(event));
-    this.discord.on('guildMemberAdd', (event) => this.handleDiscordEvent(event));
-    this.discord.on('guildMemberRemove', (event) => this.handleDiscordEvent(event));
-    this.discord.on('guildMemberUpdate', (event) => this.handleDiscordEvent(event));
-    this.discord.on('channelCreate', (event) => {
-        this.handleDiscordEvent(event);
-        this.server.notification({
-            method: "notifications/resources/list_changed",
-        });
-    });
-    this.discord.on('channelDelete', (event) => {
-        this.handleDiscordEvent(event);
-        this.server.notification({
-            method: "notifications/resources/list_changed",
-        });
-    });
-    this.discord.on('channelUpdate', (event) => this.handleDiscordEvent(event));
-    this.discord.on('guildUpdate', (event) => this.handleDiscordEvent(event));
-    this.discord.on('guildCreate', (event) => {
-        this.handleDiscordEvent(event);
-        this.server.notification({
-            method: "notifications/resources/list_changed",
-        });
-    });
-    this.discord.on('guildDelete', (event) => {
-        this.handleDiscordEvent(event);
-        this.server.notification({
-            method: "notifications/resources/list_changed",
-        });
-    });
+    const forward = (event: DiscordEventPayload) => {
+      this.handleDiscordEvent(event).catch((error: any) => {
+        console.error(`[MCP] Error handling Discord event: ${error.message}`);
+      });
+    };
+
+    for (const eventName of [
+      "messageCreate",
+      "messageUpdate",
+      "messageDelete",
+      "messageReactionAdd",
+      "messageReactionRemove",
+      "typingStart",
+      "guildMemberAdd",
+      "guildMemberRemove",
+      "guildMemberUpdate",
+      "channelCreate",
+      "channelDelete",
+      "channelUpdate",
+      "guildUpdate",
+      "guildCreate",
+      "guildDelete",
+    ] as const) {
+      this.discord.on(eventName, forward);
+    }
+  }
+
+  /** Map a Discord event to the resource URIs whose contents changed. */
+  private resourceUrisForEvent(event: DiscordEventPayload): string[] {
+    const uris: string[] = [];
+
+    if (["messageCreate", "messageUpdate", "messageDelete"].includes(event.type)) {
+      if (event.channelId) {
+        uris.push(`discord://channel/${event.channelId}/messages`);
+        uris.push(`discord://channel/${event.channelId}/latest`);
+      }
+      if (event.messageId && event.channelId) {
+        uris.push(`discord://message/${event.channelId}/${event.messageId}`);
+      }
+    }
+
+    if (event.type === "messageReactionAdd" || event.type === "messageReactionRemove") {
+      if (event.channelId && event.messageId) {
+        uris.push(`discord://message/${event.channelId}/${event.messageId}`);
+      }
+    }
+
+    if (event.type === "typingStart" && event.channelId) {
+      uris.push(`discord://channel/${event.channelId}/typing`);
+    }
+
+    if (
+      event.type === "guildMemberAdd" ||
+      event.type === "guildMemberRemove" ||
+      event.type === "guildMemberUpdate"
+    ) {
+      if (event.guildId) {
+        uris.push(`discord://guild/${event.guildId}/members`);
+      }
+    }
+
+    if (
+      event.type === "channelCreate" ||
+      event.type === "channelDelete" ||
+      event.type === "channelUpdate"
+    ) {
+      if (event.guildId) {
+        uris.push(`discord://guild/${event.guildId}/channels`);
+      }
+    }
+
+    if (
+      event.type === "guildUpdate" ||
+      event.type === "guildCreate" ||
+      event.type === "guildDelete"
+    ) {
+      if (event.guildId) {
+        uris.push(`discord://guild/${event.guildId}/info`);
+      }
+      uris.push("discord://guilds");
+    }
+
+    return uris;
   }
 
   private async handleDiscordEvent(event: DiscordEventPayload) {
-    // Ignore bot's own messages
-    if (event.userId === 'bot' || event.userName === 'Bot') return;
-
-    // 1. Notify subscribers to matching resources
-    const urisToNotify: string[] = [];
-
-    if (event.type === 'messageCreate' || event.type === 'messageUpdate' || event.type === 'messageDelete') {
-        if (event.channelId) {
-            urisToNotify.push(`discord://channel/${event.channelId}/messages`);
-            urisToNotify.push(`discord://channel/${event.channelId}/latest`);
-        }
-        if (event.messageId) {
-            urisToNotify.push(`discord://message/${event.channelId}/${event.messageId}`);
-        }
-    }
-    
-    if (event.type === 'messageReactionAdd' || event.type === 'messageReactionRemove') {
-        if (event.channelId && event.messageId) {
-            urisToNotify.push(`discord://message/${event.channelId}/${event.messageId}`);
-        }
+    // 1. Notify subscribers of the affected resources (once per session).
+    for (const uri of this.resourceUrisForEvent(event)) {
+      for (const sessionId of this.registry.getSubscribers(uri)) {
+        await this.sendToSession(sessionId, {
+          method: "notifications/resources/updated",
+          params: { uri },
+        });
+      }
     }
 
-    if (event.type === 'typingStart' && event.channelId) {
-        urisToNotify.push(`discord://channel/${event.channelId}/typing`);
-    }
-
-    if (event.type === 'guildMemberAdd' || event.type === 'guildMemberRemove' || event.type === 'guildMemberUpdate') {
-        if (event.guildId) {
-            urisToNotify.push(`discord://guild/${event.guildId}/members`);
-        }
-    }
-
-    if (event.type === 'channelCreate' || event.type === 'channelDelete' || event.type === 'channelUpdate') {
-        if (event.guildId) {
-            urisToNotify.push(`discord://guild/${event.guildId}/channels`);
-        }
-    }
-
-    if (event.type === 'guildUpdate' || event.type === 'guildCreate' || event.type === 'guildDelete') {
-        if (event.guildId) {
-            urisToNotify.push(`discord://guild/${event.guildId}/info`);
-        }
-        urisToNotify.push(`discord://guilds`);
-    }
-
-    for (const uri of urisToNotify) {
-        const subscribers = this.registry.getSubscribers(uri);
-        for (const sessionId of subscribers) {
-            await this.server.notification({
-                method: "notifications/resources/updated",
-                params: { uri }
-            });
-        }
-    }
-
-    // 2. Custom event notification
-    if (process.env.EVENT_PAYLOADS !== '0') {
-        const subscribers = this.registry.getSubscribers("notifications/discord/event");
-        if (subscribers.size > 0) {
-            for (const sessionId of subscribers) {
-                await this.server.notification({
-                    method: "notifications/discord/event",
-                    params: {
-                        type: event.type,
-                        guild_id: event.guildId,
-                        channel_id: event.channelId,
-                        message_id: event.messageId,
-                        author_id: event.userId,
-                        author_name: event.userName,
-                        content: event.content,
-                        timestamp: event.timestamp,
-                    }
-                });
-            }
-        }
+    // 2. Custom event notifications for clients subscribed to the event feed.
+    if (process.env.EVENT_PAYLOADS !== "0") {
+      for (const sessionId of this.registry.getSubscribers("notifications/discord/event")) {
+        await this.sendToSession(sessionId, {
+          method: "notifications/discord/event",
+          params: {
+            type: event.type,
+            guild_id: event.guildId,
+            channel_id: event.channelId,
+            message_id: event.messageId,
+            author_id: event.userId,
+            author_name: event.userName,
+            emoji: event.emoji,
+            content: event.content,
+            timestamp: event.timestamp,
+          },
+        });
+      }
     }
   }
 
-  private setupToolHandlers() {
-    this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  // -------------------------------------------------------------------- tools
+
+  private registerToolHandlers(server: Server) {
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: [
         {
           name: "list_guilds",
@@ -191,14 +229,14 @@ export class DiscordMcpServer {
         },
         {
           name: "read_messages",
-          description: "Read messages from a channel",
+          description: "Read messages from a channel (oldest first, max 100)",
           inputSchema: {
             type: "object",
             properties: {
               channel_id: { type: "string" },
-              limit: { type: "number", default: 50 },
-              before: { type: "string" },
-              after: { type: "string" },
+              limit: { type: "integer", minimum: 1, maximum: 100, default: 50 },
+              before: { type: "string", description: "ISO 8601 timestamp; only messages before this time" },
+              after: { type: "string", description: "ISO 8601 timestamp; only messages after this time" },
             },
             required: ["channel_id"],
           },
@@ -211,32 +249,34 @@ export class DiscordMcpServer {
             properties: {
               channel_id: { type: "string" },
               content: { type: "string" },
-              reply_to: { type: "string" },
+              reply_to: { type: "string", description: "Message ID to reply to" },
             },
             required: ["channel_id", "content"],
           },
         },
         {
           name: "edit_message",
-          description: "Edit a message (only own messages)",
+          description: "Edit a message (only messages sent by the bot)",
           inputSchema: {
             type: "object",
             properties: {
+              channel_id: { type: "string" },
               message_id: { type: "string" },
               content: { type: "string" },
             },
-            required: ["message_id", "content"],
+            required: ["channel_id", "message_id", "content"],
           },
         },
         {
           name: "delete_message",
-          description: "Delete a message (only own messages)",
+          description: "Delete a message (only messages sent by the bot)",
           inputSchema: {
             type: "object",
             properties: {
+              channel_id: { type: "string" },
               message_id: { type: "string" },
             },
-            required: ["message_id"],
+            required: ["channel_id", "message_id"],
           },
         },
         {
@@ -247,14 +287,14 @@ export class DiscordMcpServer {
             properties: {
               channel_id: { type: "string" },
               message_id: { type: "string" },
-              emoji: { type: "string" },
+              emoji: { type: "string", description: "Unicode emoji or custom emoji name/id" },
             },
             required: ["channel_id", "message_id", "emoji"],
           },
         },
         {
           name: "remove_reaction",
-          description: "Remove a reaction from a message",
+          description: "Remove the bot's reaction from a message",
           inputSchema: {
             type: "object",
             properties: {
@@ -327,7 +367,7 @@ export class DiscordMcpServer {
       ],
     }));
 
-    this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const { name, arguments: args } = request.params;
       if (!args) throw new Error("Arguments are required");
 
@@ -338,14 +378,14 @@ export class DiscordMcpServer {
             return { content: [{ type: "text", text: JSON.stringify(guilds, null, 2) }] };
           }
           case "list_channels": {
-            const { guild_id } = z.object({ guild_id: z.string() }).parse(args);
+            const { guild_id } = z.object({ guild_id: z.string().min(1) }).parse(args);
             const channels = await this.discord.listChannels(guild_id);
             return { content: [{ type: "text", text: JSON.stringify(channels, null, 2) }] };
           }
           case "read_messages": {
             const { channel_id, limit = 50, before, after } = z.object({
-              channel_id: z.string(),
-              limit: z.number().optional(),
+              channel_id: z.string().min(1),
+              limit: z.number().int().min(1).max(100).optional(),
               before: z.string().optional(),
               after: z.string().optional(),
             }).parse(args);
@@ -354,7 +394,7 @@ export class DiscordMcpServer {
           }
           case "send_message": {
             const { channel_id, content, reply_to } = z.object({
-              channel_id: z.string(),
+              channel_id: z.string().min(1),
               content: z.string(),
               reply_to: z.string().optional(),
             }).parse(args);
@@ -362,71 +402,74 @@ export class DiscordMcpServer {
             return { content: [{ type: "text", text: JSON.stringify(message, null, 2) }] };
           }
           case "edit_message": {
-            const { message_id, content } = z.object({
-              message_id: z.string(),
+            const { channel_id, message_id, content } = z.object({
+              channel_id: z.string().min(1),
+              message_id: z.string().min(1),
               content: z.string(),
             }).parse(args);
-            const message = await this.discord.editMessage(message_id, content);
+            const message = await this.discord.editMessage(channel_id, message_id, content);
             return { content: [{ type: "text", text: JSON.stringify(message, null, 2) }] };
           }
           case "delete_message": {
-            const { message_id } = z.object({ message_id: z.string() }).parse(args);
-            await this.discord.deleteMessage(message_id);
+            const { channel_id, message_id } = z.object({
+              channel_id: z.string().min(1),
+              message_id: z.string().min(1),
+            }).parse(args);
+            await this.discord.deleteMessage(channel_id, message_id);
             return { content: [{ type: "text", text: "Message deleted" }] };
           }
           case "add_reaction": {
             const { channel_id, message_id, emoji } = z.object({
-              channel_id: z.string(),
-              message_id: z.string(),
-              emoji: z.string(),
+              channel_id: z.string().min(1),
+              message_id: z.string().min(1),
+              emoji: z.string().min(1),
             }).parse(args);
             await this.discord.addReaction(channel_id, message_id, emoji);
             return { content: [{ type: "text", text: "Reaction added" }] };
           }
           case "remove_reaction": {
             const { channel_id, message_id, emoji } = z.object({
-              channel_id: z.string(),
-              message_id: z.string(),
-              emoji: z.string(),
+              channel_id: z.string().min(1),
+              message_id: z.string().min(1),
+              emoji: z.string().min(1),
             }).parse(args);
             await this.discord.removeReaction(channel_id, message_id, emoji);
             return { content: [{ type: "text", text: "Reaction removed" }] };
           }
           case "get_user": {
-            const { user_id } = z.object({ user_id: z.string() }).parse(args);
+            const { user_id } = z.object({ user_id: z.string().min(1) }).parse(args);
             const user = await this.discord.getUser(user_id);
             return { content: [{ type: "text", text: JSON.stringify(user, null, 2) }] };
           }
           case "list_members": {
-            const { guild_id } = z.object({ guild_id: z.string() }).parse(args);
+            const { guild_id } = z.object({ guild_id: z.string().min(1) }).parse(args);
             const members = await this.discord.listMembers(guild_id);
             return { content: [{ type: "text", text: JSON.stringify(members, null, 2) }] };
           }
           case "send_dm": {
             const { user_id, content } = z.object({
-              user_id: z.string(),
+              user_id: z.string().min(1),
               content: z.string(),
             }).parse(args);
             const message = await this.discord.sendDM(user_id, content);
             return { content: [{ type: "text", text: JSON.stringify(message, null, 2) }] };
           }
           case "start_typing": {
-            const { channel_id } = z.object({ channel_id: z.string() }).parse(args);
+            const { channel_id } = z.object({ channel_id: z.string().min(1) }).parse(args);
             await this.discord.startTyping(channel_id);
             return { content: [{ type: "text", text: "Typing started" }] };
           }
           case "mock_post_message": {
             const { channel_id, author_id, author_name, content } = z.object({
-              channel_id: z.string(),
-              author_id: z.string(),
-              author_name: z.string(),
+              channel_id: z.string().min(1),
+              author_id: z.string().min(1),
+              author_name: z.string().min(1),
               content: z.string(),
             }).parse(args);
-            const mockSource = this.discord as any;
-            if (typeof mockSource.mockPostMessage !== 'function') {
-                throw new Error("mock_post_message is only available in mock mode");
+            if (typeof this.discord.mockPostMessage !== "function") {
+              throw new Error("mock_post_message is only available in mock mode");
             }
-            const message = await mockSource.mockPostMessage(channel_id, author_id, author_name, content);
+            const message = await this.discord.mockPostMessage(channel_id, author_id, author_name, content);
             return { content: [{ type: "text", text: JSON.stringify(message, null, 2) }] };
           }
           default:
@@ -441,14 +484,16 @@ export class DiscordMcpServer {
     });
   }
 
-  private setupResourceHandlers() {
-    this.server.setRequestHandler(ListResourcesRequestSchema, async () => ({
+  // ---------------------------------------------------------------- resources
+
+  private registerResourceHandlers(server: Server, sessionId: string) {
+    server.setRequestHandler(ListResourcesRequestSchema, async () => ({
       resources: [
         { uri: "discord://guilds", name: "List of guilds" },
       ],
     }));
 
-    this.server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({
+    server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({
       resourceTemplates: [
         { uriTemplate: "discord://guild/{guild_id}/info", name: "Guild info" },
         { uriTemplate: "discord://guild/{guild_id}/channels", name: "Guild channels" },
@@ -461,114 +506,214 @@ export class DiscordMcpServer {
       ],
     }));
 
-    this.server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
       const { uri } = request.params;
-      try {
-        if (uri === "discord://guilds") {
+
+      if (uri === "discord://guilds") {
+        const guilds = await this.discord.listGuilds();
+        return { contents: [{ uri, text: JSON.stringify(guilds, null, 2) }] };
+      }
+
+      const guildMatch = uri.match(/^discord:\/\/guild\/([^/]+)\/(info|channels|members)$/);
+      if (guildMatch) {
+        const [, guildId, type] = guildMatch;
+        if (type === "info") {
           const guilds = await this.discord.listGuilds();
-          return { contents: [{ uri, text: JSON.stringify(guilds, null, 2) }] };
+          const guild = guilds.find((g) => g.id === guildId);
+          if (!guild) throw new Error(`Guild not found: ${guildId}`);
+          return { contents: [{ uri, text: JSON.stringify(guild, null, 2) }] };
         }
-
-        const guildMatch = uri.match(/^discord:\/\/guild\/([^/]+)\/(info|channels|members)$/);
-        if (guildMatch) {
-          const [, guildId, type] = guildMatch;
-          if (type === 'info') {
-             // For info, maybe just return name?
-             const guilds = await this.discord.listGuilds();
-             const guild = guilds.find(g => g.id === guildId);
-             return { contents: [{ uri, text: JSON.stringify(guild, null, 2) }] };
-          }
-          if (type === 'channels') {
-            const channels = await this.discord.listChannels(guildId);
-            return { contents: [{ uri, text: JSON.stringify(channels, null, 2) }] };
-          }
-          if (type === 'members') {
-            const members = await this.discord.listMembers(guildId);
-            return { contents: [{ uri, text: JSON.stringify(members, null, 2) }] };
-          }
+        if (type === "channels") {
+          const channels = await this.discord.listChannels(guildId);
+          return { contents: [{ uri, text: JSON.stringify(channels, null, 2) }] };
         }
+        const members = await this.discord.listMembers(guildId);
+        return { contents: [{ uri, text: JSON.stringify(members, null, 2) }] };
+      }
 
-        const channelMatch = uri.match(/^discord:\/\/channel\/([^/]+)\/(messages|latest|typing)$/);
-        if (channelMatch) {
-          const [, channelId, type] = channelMatch;
-          if (type === 'messages') {
-            const messages = await this.discord.readMessages(channelId, 50);
-            return { contents: [{ uri, text: JSON.stringify(messages, null, 2) }] };
-          }
-          if (type === 'latest') {
-            const messages = await this.discord.readMessages(channelId, 1);
-            return { contents: [{ uri, text: JSON.stringify(messages[0] || null, null, 2) }] };
-          }
-          if (type === 'typing') {
-             return { contents: [{ uri, text: "Typing information is handled via notifications" }] };
-          }
-        }
-
-        const dmMatch = uri.match(/^discord:\/\/dm\/([^/]+)\/messages$/);
-        if (dmMatch) {
-          const [, userId] = dmMatch;
-          const messages = await this.discord.readMessages(`dm-${userId}`, 50);
+      const channelMatch = uri.match(/^discord:\/\/channel\/([^/]+)\/(messages|latest|typing)$/);
+      if (channelMatch) {
+        const [, channelId, type] = channelMatch;
+        if (type === "messages") {
+          const messages = await this.discord.readMessages(channelId, 50);
           return { contents: [{ uri, text: JSON.stringify(messages, null, 2) }] };
         }
-
-        const msgMatch = uri.match(/^discord:\/\/message\/([^/]+)\/([^/]+)$/);
-        if (msgMatch) {
-          const [, channelId, messageId] = msgMatch;
-          // This is tricky because we need to fetch the message.
-          // For now, let's just find it in the messages cache (which we don't have easily)
-          // or just use readMessages with a filter.
-          const messages = await this.discord.readMessages(channelId, 100);
-          const msg = messages.find(m => m.id === messageId);
-          if (!msg) throw new Error("Message not found");
-          return { contents: [{ uri, text: JSON.stringify(msg, null, 2) }] };
+        if (type === "latest") {
+          const messages = await this.discord.readMessages(channelId, 1);
+          return { contents: [{ uri, text: JSON.stringify(messages[0] || null, null, 2) }] };
         }
-
-        throw new Error(`Resource not found: ${uri}`);
-      } catch (error: any) {
-        throw new Error(error.message);
+        const typing = await this.discord.getTypingUsers(channelId);
+        return { contents: [{ uri, text: JSON.stringify(typing, null, 2) }] };
       }
+
+      const dmMatch = uri.match(/^discord:\/\/dm\/([^/]+)\/messages$/);
+      if (dmMatch) {
+        const [, userId] = dmMatch;
+        const messages = await this.discord.readMessages(`dm-${userId}`, 50);
+        return { contents: [{ uri, text: JSON.stringify(messages, null, 2) }] };
+      }
+
+      const msgMatch = uri.match(/^discord:\/\/message\/([^/]+)\/([^/]+)$/);
+      if (msgMatch) {
+        const [, channelId, messageId] = msgMatch;
+        const msg = await this.discord.getMessage(channelId, messageId);
+        return { contents: [{ uri, text: JSON.stringify(msg, null, 2) }] };
+      }
+
+      throw new Error(`Resource not found: ${uri}`);
     });
 
-    this.server.setRequestHandler(SubscribeRequestSchema, async (request) => {
+    // Subscriptions are per-session; each session gets its own Server instance
+    // bound to this sessionId.
+    server.setRequestHandler(SubscribeRequestSchema, async (request) => {
       const { uri } = request.params;
-      // In a real MCP server, the sessionId is provided by the transport.
-      // Here, we'll have to assume it's part of the connection or handle it via the transport.
-      // However, the SDK might not expose sessionId directly in the request.
-      // This is a limitation of the current MCP spec/SDK implementation for stdio.
-      // For now, let's use a placeholder or see if we can get it.
-      // Wait, the spec says subscriptions are per-session.
-      // In stdio, there's only one session per process.
-      // So we can just use "default-session".
-      this.registry.subscribe(uri, "default-session");
+      this.registry.subscribe(uri, sessionId);
       return {};
     });
 
-    this.server.setRequestHandler(UnsubscribeRequestSchema, async (request) => {
+    server.setRequestHandler(UnsubscribeRequestSchema, async (request) => {
       const { uri } = request.params;
-      this.registry.unsubscribe(uri, "default-session");
+      this.registry.unsubscribe(uri, sessionId);
       return {};
     });
   }
 
-  private setupSubscriptionHandlers() {
-      // This is where we would handle custom subscriptions if needed.
-  }
+  // ---------------------------------------------------------------- transports
 
   async createStdioServer() {
+    const sessionId = randomUUID();
+    const server = this.createServer(sessionId);
     const transport = new StdioServerTransport();
-    await this.server.connect(transport);
+    transport.onclose = () => this.cleanupSession(sessionId);
+    await server.connect(transport);
   }
 
-  // For HTTP transport, we might need a different approach.
-  // But the prompt says "Streamable HTTP (--http --port 3333, bind 127.0.0.1 only)".
-  // I'll implement it if requested.
+  /**
+   * Streamable HTTP transport, bound to 127.0.0.1 only.
+   * Each MCP session (identified by the Mcp-Session-Id header) gets its own
+   * Server + StreamableHTTPServerTransport pair.
+   */
   async createHttpServer(port: number) {
-      // This would require an HTTP transport implementation.
-      // The SDK might not have it out of the box or it might be under a different name.
-      // Let's check.
+    const transports = new Map<string, StreamableHTTPServerTransport>();
+
+    const httpServer = http.createServer((req, res) => {
+      this.handleHttpRequest(req, res, transports).catch((error: any) => {
+        console.error(`[HTTP] Request failed: ${error.message}`);
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+        }
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          error: { code: -32603, message: "Internal error" },
+          id: null,
+        }));
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once("error", reject);
+      httpServer.listen(port, "127.0.0.1", resolve);
+    });
+
+    console.error(`[HTTP] MCP server listening on http://127.0.0.1:${port}${HTTP_PATH}`);
   }
 
-  // Method to allow the main loop to subscribe to the registry's notifications
-  // or rather, the server to send them.
-  // The server.notification is already used in handleDiscordEvent.
+  private async handleHttpRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    transports: Map<string, StreamableHTTPServerTransport>,
+  ) {
+    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+    if (url.pathname !== HTTP_PATH) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: `Not found. Use ${HTTP_PATH}` }));
+      return;
+    }
+
+    const sessionIdHeader = req.headers["mcp-session-id"];
+    const sessionId = typeof sessionIdHeader === "string" ? sessionIdHeader : undefined;
+
+    let body: unknown;
+    if (req.method === "POST") {
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Invalid JSON body" }));
+        return;
+      }
+    }
+
+    // Existing session: route to its transport.
+    if (sessionId) {
+      const transport = transports.get(sessionId);
+      if (!transport) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          error: { code: -32001, message: "Session not found" },
+          id: null,
+        }));
+        return;
+      }
+      await transport.handleRequest(req, res, body);
+      if (req.method === "DELETE") {
+        // Session terminated: clean up immediately (idempotent with onclose).
+        transports.delete(sessionId);
+        this.cleanupSession(sessionId);
+      }
+      return;
+    }
+
+    // New session: only allowed for POST initialize requests.
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST, DELETE" });
+      res.end();
+      return;
+    }
+
+    const newSessionId = randomUUID();
+    const server = this.createServer(newSessionId);
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => newSessionId,
+      onsessioninitialized: (sid) => {
+        transports.set(sid, transport);
+      },
+    });
+    transport.onclose = () => {
+      transports.delete(newSessionId);
+      this.cleanupSession(newSessionId);
+    };
+
+    await server.connect(transport);
+    await transport.handleRequest(req, res, body);
+  }
+}
+
+function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error("Request body too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (chunks.length === 0) {
+        resolve(undefined);
+        return;
+      }
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      } catch (error) {
+        reject(error);
+      }
+    });
+    req.on("error", reject);
+  });
 }

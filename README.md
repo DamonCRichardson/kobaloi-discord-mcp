@@ -7,12 +7,12 @@ A Model Context Protocol (MCP) server that integrates with Discord. It allows LL
 - **Tools**:
   - `list_guilds`: List all accessible guilds.
   - `list_channels`: List channels in a specific guild.
-  - `read_messages`: Read messages from a channel.
-  - `send_message`: Send a message to a channel.
-  - `edit_message`: Edit a message.
-  - `delete_message`: Delete a message.
+  - `read_messages`: Read messages from a channel (`before`/`after` are ISO 8601 timestamps; max 100).
+  - `send_message`: Send a message to a channel (`reply_to` is the *message ID* to reply to).
+  - `edit_message`: Edit a message (requires `channel_id` + `message_id`; bot's own messages only).
+  - `delete_message`: Delete a message (requires `channel_id` + `message_id`; bot's own messages only).
   - `add_reaction`: Add a reaction to a message.
-  - `remove_reaction`: Remove a reaction from a message.
+  - `remove_reaction`: Remove the bot's reaction from a message.
   - `get_user`: Get user information.
   - `list_members`: List members in a guild.
   - `send_dm`: Send a direct message to a user.
@@ -26,7 +26,7 @@ A Model Context Protocol (MCP) server that integrates with Discord. It allows LL
   - `discord://guild/{guild_id}/members`: Guild members.
   - `discord://channel/{channel_id}/messages`: Channel messages.
   - `discord://channel/{channel_id}/latest`: Latest message in a channel.
-  - `discord://channel/{channel_id}/typing`: Channel typing status.
+  - `discord://channel/{channel_id}/typing`: Users currently typing in a channel.
   - `discord://dm/{user_id}/messages`: Direct messages with a user.
   - `discord://message/{channel_id}/{message_id}`: A single message.
 
@@ -56,7 +56,16 @@ A Model Context Protocol (MCP) server that integrates with Discord. It allows LL
    Create a `.env` file in the root directory:
    ```env
    DISCORD_TOKEN=your_bot_token_here
+   # Optional: restrict the bot to specific guilds / channels (comma-separated).
+   # Empty means "allow everything".
+   ALLOWED_GUILD_IDS=
+   ALLOWED_CHANNEL_IDS=
+   # Set to 0 to disable the custom notifications/discord/event feed.
+   EVENT_PAYLOADS=1
    ```
+
+   > ⚠️ Never commit your `.env` file. If a token is ever exposed, rotate it in
+   > the Discord Developer Portal.
 
 4. Build the project:
    ```bash
@@ -83,7 +92,13 @@ npm run start
 
 The server supports:
 - **stdio**: Default transport for most MCP clients.
-- **Streamable HTTP**: For web-based clients.
+- **Streamable HTTP**: For web-based clients. The server binds to `127.0.0.1` only:
+  ```bash
+  node dist/index.js --http --port 3333
+  # MCP endpoint: http://127.0.0.1:3333/mcp
+  ```
+  Each client session is isolated (per-session subscriptions) via the
+  `Mcp-Session-Id` header.
 
 ## Development
 

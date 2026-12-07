@@ -1,12 +1,9 @@
-import { 
-  Client, 
-  GatewayIntentBits, 
-  Message, 
-  TextChannel, 
-  DMChannel, 
-  User, 
-  GuildMember, 
-  Collection
+import {
+  Client,
+  GatewayIntentBits,
+  Message,
+  MessageCreateOptions,
+  TextChannel,
 } from 'discord.js';
 import { EventEmitter } from 'events';
 import {
@@ -16,24 +13,27 @@ import {
   DiscordMessage,
   DiscordUser,
   DiscordMember,
+  DiscordTypingUser,
   DiscordEventPayload,
 } from './interface.js';
-import * as dotenv from 'dotenv';
 
-dotenv.config();
+/** How long a typing indicator is considered active (Discord indicators last ~10s max). */
+const TYPING_TTL_MS = 10_000;
 
 export class RealDiscordSource extends EventEmitter implements DiscordSource {
   private client: Client;
   private token: string;
   private allowedGuildIds: string[];
   private allowedChannelIds: string[];
+  /** channelId -> (userId -> expiry timestamp) */
+  private typingUsers = new Map<string, Map<string, { username?: string; expires: number }>>();
 
   constructor() {
     super();
     const token = process.env.DISCORD_TOKEN || '';
     this.token = token.trim();
-    this.allowedGuildIds = process.env.ALLOWED_GUILD_IDS ? process.env.ALLOWED_GUILD_IDS.split(',').map(s => s.trim()) : [];
-    this.allowedChannelIds = process.env.ALLOWED_CHANNEL_IDS ? process.env.ALLOWED_CHANNEL_IDS.split(',').map(s => s.trim()) : [];
+    this.allowedGuildIds = this.parseList(process.env.ALLOWED_GUILD_IDS);
+    this.allowedChannelIds = this.parseList(process.env.ALLOWED_CHANNEL_IDS);
 
     this.client = new Client({
       intents: [
@@ -49,9 +49,33 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
     this.setupEventListeners();
   }
 
+  private parseList(value?: string): string[] {
+    return value ? value.split(',').map((s) => s.trim()).filter(Boolean) : [];
+  }
+
+  /** Empty allowlist means "allow everything". */
+  private isGuildAllowed(guildId: string): boolean {
+    return this.allowedGuildIds.length === 0 || this.allowedGuildIds.includes(guildId);
+  }
+
+  private isChannelAllowed(channelId: string): boolean {
+    return this.allowedChannelIds.length === 0 || this.allowedChannelIds.includes(channelId);
+  }
+
+  /** Channel events may deliver DM channels, which have no guildId. */
+  private guildIdOf(channel: unknown): string | null {
+    if (channel && typeof channel === 'object' && 'guildId' in channel) {
+      const guildId = (channel as { guildId: string | null }).guildId;
+      return guildId ?? null;
+    }
+    return null;
+  }
+
   private setupEventListeners() {
-    this.client.on('messageCreate', (message: Message) => {
+    this.client.on('messageCreate', (message) => {
       if (message.author.bot) return;
+      if (message.guildId && !this.isGuildAllowed(message.guildId)) return;
+      if (!this.isChannelAllowed(message.channelId)) return;
       this.emit('messageCreate', {
         type: 'messageCreate',
         channelId: message.channelId,
@@ -64,20 +88,24 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
       } as DiscordEventPayload);
     });
 
-    this.client.on('messageUpdate', (oldMessage: any, newMessage: Message) => {
-      if (newMessage.author.bot) return;
+    this.client.on('messageUpdate', (_oldMessage, newMessage) => {
+      if (newMessage.partial || !newMessage.author || newMessage.author.bot) return;
+      if (newMessage.guildId && !this.isGuildAllowed(newMessage.guildId)) return;
+      if (!this.isChannelAllowed(newMessage.channelId)) return;
       this.emit('messageUpdate', {
         type: 'messageUpdate',
         channelId: newMessage.channelId,
         guildId: newMessage.guildId ?? undefined,
         messageId: newMessage.id,
         content: newMessage.content,
-        timestamp: newMessage.createdAt.toISOString(),
+        timestamp: (newMessage.editedAt ?? newMessage.createdAt).toISOString(),
       } as DiscordEventPayload);
     });
 
-    this.client.on('messageDelete', (message: any) => {
-      if (message.author?.bot) return;
+    this.client.on('messageDelete', (message) => {
+      if (message.partial || !message.author || message.author.bot) return;
+      if (message.guildId && !this.isGuildAllowed(message.guildId)) return;
+      if (!this.isChannelAllowed(message.channelId)) return;
       this.emit('messageDelete', {
         type: 'messageDelete',
         channelId: message.channelId,
@@ -86,142 +114,167 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
       } as DiscordEventPayload);
     });
 
-    this.client.on('messageDeleteBulk', (messages: any, channel: any) => {
-      messages.forEach((message: any) => {
-        if (message.author?.bot) return;
+    this.client.on('messageDeleteBulk', (messages) => {
+      for (const message of messages.values()) {
+        if (message.partial || !message.author || message.author.bot) continue;
+        if (message.guildId && !this.isGuildAllowed(message.guildId)) continue;
         this.emit('messageDelete', {
           type: 'messageDelete',
           channelId: message.channelId,
           guildId: message.guildId ?? undefined,
           messageId: message.id,
         } as DiscordEventPayload);
-      });
+      }
     });
 
-    this.client.on('messageReactionAdd', (reaction: any) => {
+    // discord.js v14 provides the reacting user directly as the second argument.
+    this.client.on('messageReactionAdd', (reaction, user) => {
       const message = reaction.message;
-      if (message.author.bot) return;
+      if (message.partial || !message.author || message.author.bot) return;
+      if (user.bot) return;
+      if (message.guildId && !this.isGuildAllowed(message.guildId)) return;
       this.emit('messageReactionAdd', {
         type: 'messageReactionAdd',
         channelId: message.channelId,
+        guildId: message.guildId ?? undefined,
         messageId: message.id,
-        emoji: reaction.emoji.name,
+        userId: user.id,
+        userName: user.username,
+        emoji: reaction.emoji.name ?? reaction.emoji.id ?? undefined,
       } as DiscordEventPayload);
     });
 
-    this.client.on('messageReactionRemove', (reaction: any) => {
+    this.client.on('messageReactionRemove', (reaction, user) => {
       const message = reaction.message;
-      if (message.author.bot) return;
+      if (message.partial || !message.author || message.author.bot) return;
+      if (user.bot) return;
+      if (message.guildId && !this.isGuildAllowed(message.guildId)) return;
       this.emit('messageReactionRemove', {
         type: 'messageReactionRemove',
         channelId: message.channelId,
+        guildId: message.guildId ?? undefined,
         messageId: message.id,
-        emoji: reaction.emoji.name,
+        userId: user.id,
+        userName: user.username,
+        emoji: reaction.emoji.name ?? reaction.emoji.id ?? undefined,
       } as DiscordEventPayload);
     });
 
-    this.client.on('ready', () => {
-        console.log(`[RealDiscord] Logged in as ${this.client.user?.tag}`);
-        this.client.channels.cache.forEach(channel => {
-            if (channel.isTextBased()) {
-                (channel as any).on('typingStart', () => {
-                    this.emit('typingStart', {
-                        type: 'typingStart',
-                        channelId: channel.id,
-                    } as DiscordEventPayload);
-                });
-            }
-        });
+    // Client-level typing event (discord.js >= 14.x): typing.channel / typing.user.
+    this.client.on('typingStart', (typing) => {
+      const channel = typing.channel;
+      if (!this.isChannelAllowed(channel.id)) return;
+      const guildId = typing.guild?.id;
+      if (guildId && !this.isGuildAllowed(guildId)) return;
+
+      const now = Date.now();
+      let users = this.typingUsers.get(channel.id);
+      if (!users) {
+        users = new Map();
+        this.typingUsers.set(channel.id, users);
+      }
+      users.set(typing.user.id, { username: typing.user.username ?? undefined, expires: now + TYPING_TTL_MS });
+
+      this.emit('typingStart', {
+        type: 'typingStart',
+        channelId: channel.id,
+        guildId,
+        userId: typing.user.id,
+        userName: typing.user.username ?? undefined,
+      } as DiscordEventPayload);
     });
 
-    this.client.on('channelCreate', (channel: any) => {
-        if (channel.isTextBased()) {
-            channel.on('typingStart', () => {
-                this.emit('typingStart', {
-                    type: 'typingStart',
-                    channelId: channel.id,
-                } as DiscordEventPayload);
-            });
-        }
-        this.emit('channelCreate', {
-            type: 'channelCreate',
-            guildId: channel.guildId ?? undefined,
-            channelId: channel.id,
-        } as DiscordEventPayload);
+    this.client.on('channelCreate', (channel) => {
+      const guildId = this.guildIdOf(channel);
+      if (guildId && !this.isGuildAllowed(guildId)) return;
+      this.emit('channelCreate', {
+        type: 'channelCreate',
+        guildId: guildId ?? undefined,
+        channelId: channel.id,
+      } as DiscordEventPayload);
     });
 
-    this.client.on('channelDelete', (channel: any) => {
-        this.emit('channelDelete', {
-            type: 'channelDelete',
-            guildId: channel.guildId ?? undefined,
-            channelId: channel.id,
-        } as DiscordEventPayload);
+    this.client.on('channelDelete', (channel) => {
+      const guildId = this.guildIdOf(channel);
+      if (guildId && !this.isGuildAllowed(guildId)) return;
+      this.emit('channelDelete', {
+        type: 'channelDelete',
+        guildId: guildId ?? undefined,
+        channelId: channel.id,
+      } as DiscordEventPayload);
     });
 
-    this.client.on('channelUpdate', (oldChannel: any, newChannel: any) => {
-        this.emit('channelUpdate', {
-            type: 'channelUpdate',
-            guildId: newChannel.guildId ?? undefined,
-            channelId: newChannel.id,
-        } as DiscordEventPayload);
+    this.client.on('channelUpdate', (_oldChannel, newChannel) => {
+      const guildId = this.guildIdOf(newChannel);
+      if (guildId && !this.isGuildAllowed(guildId)) return;
+      this.emit('channelUpdate', {
+        type: 'channelUpdate',
+        guildId: guildId ?? undefined,
+        channelId: newChannel.id,
+      } as DiscordEventPayload);
     });
 
     this.client.on('guildMemberAdd', (member) => {
-        this.emit('guildMemberAdd', {
-            type: 'guildMemberAdd',
-            guildId: member.guild.id,
-            userId: member.id,
-            userName: member.user.username,
-        } as DiscordEventPayload);
+      if (!this.isGuildAllowed(member.guild.id)) return;
+      this.emit('guildMemberAdd', {
+        type: 'guildMemberAdd',
+        guildId: member.guild.id,
+        userId: member.id,
+        userName: member.user.username,
+      } as DiscordEventPayload);
     });
 
     this.client.on('guildMemberRemove', (member) => {
-        this.emit('guildMemberRemove', {
-            type: 'guildMemberRemove',
-            guildId: member.guild.id,
-            userId: member.id,
-        } as DiscordEventPayload);
+      if (!this.isGuildAllowed(member.guild.id)) return;
+      this.emit('guildMemberRemove', {
+        type: 'guildMemberRemove',
+        guildId: member.guild.id,
+        userId: member.id,
+      } as DiscordEventPayload);
     });
 
-    this.client.on('guildMemberUpdate', (oldMember, newMember) => {
-        this.emit('guildMemberUpdate', {
-            type: 'guildMemberUpdate',
-            guildId: newMember.guild.id,
-            userId: newMember.id,
-        } as DiscordEventPayload);
+    this.client.on('guildMemberUpdate', (_oldMember, newMember) => {
+      if (!this.isGuildAllowed(newMember.guild.id)) return;
+      this.emit('guildMemberUpdate', {
+        type: 'guildMemberUpdate',
+        guildId: newMember.guild.id,
+        userId: newMember.id,
+      } as DiscordEventPayload);
     });
 
-    this.client.on('guildUpdate', (oldGuild, newGuild) => {
-        this.emit('guildUpdate', {
-            type: 'guildUpdate',
-            guildId: newGuild.id,
-        } as DiscordEventPayload);
+    this.client.on('guildUpdate', (_oldGuild, newGuild) => {
+      if (!this.isGuildAllowed(newGuild.id)) return;
+      this.emit('guildUpdate', {
+        type: 'guildUpdate',
+        guildId: newGuild.id,
+      } as DiscordEventPayload);
     });
 
     this.client.on('guildCreate', (guild) => {
-        this.emit('guildCreate', {
-            type: 'guildCreate',
-            guildId: guild.id,
-        } as DiscordEventPayload);
+      if (!this.isGuildAllowed(guild.id)) return;
+      this.emit('guildCreate', {
+        type: 'guildCreate',
+        guildId: guild.id,
+      } as DiscordEventPayload);
     });
 
     this.client.on('guildDelete', (guild) => {
-        this.emit('guildDelete', {
-            type: 'guildDelete',
-            guildId: guild.id,
-        } as DiscordEventPayload);
+      this.emit('guildDelete', {
+        type: 'guildDelete',
+        guildId: guild.id,
+      } as DiscordEventPayload);
     });
   }
 
   async login(): Promise<void> {
     if (!this.token) {
-        throw new Error('DISCORD_TOKEN is not set');
+      throw new Error('DISCORD_TOKEN is not set');
     }
     try {
-        await this.client.login(this.token);
+      await this.client.login(this.token);
     } catch (error: any) {
-        console.error(`[RealDiscord] Login failed: ${error.message}`);
-        throw error;
+      console.error(`[RealDiscord] Login failed: ${error.message}`);
+      throw error;
     }
   }
 
@@ -229,128 +282,153 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
     await this.client.destroy();
   }
 
+  /**
+   * Resolve a channel by id (cache first, then REST fetch) and enforce
+   * channel/guild allowlists. Also works for DM channels.
+   */
+  private async resolveChannel(channelId: string): Promise<TextChannel> {
+    let channel = this.client.channels.cache.get(channelId);
+    if (!channel) {
+      try {
+        channel = (await this.client.channels.fetch(channelId)) ?? undefined;
+      } catch {
+        channel = undefined;
+      }
+    }
+    if (!channel || !channel.isTextBased()) throw new Error('Invalid channel');
+    if (!this.isChannelAllowed(channel.id)) throw new Error('Channel not allowed');
+    return channel as TextChannel;
+  }
+
+  private toDiscordMessage(m: Message): DiscordMessage {
+    return {
+      id: m.id,
+      channelId: m.channelId,
+      guildId: m.guildId ?? undefined,
+      authorId: m.author.id,
+      authorName: m.member?.displayName ?? m.author.globalName ?? m.author.username,
+      content: m.content,
+      timestamp: m.createdAt.toISOString(),
+      reactions: Array.from(m.reactions.cache.values()).map((r) => ({
+        emoji: r.emoji.name ?? r.emoji.id ?? '',
+        count: r.count,
+      })),
+    };
+  }
+
   async listGuilds(): Promise<DiscordGuild[]> {
-    return this.client.guilds.cache.map(g => ({ id: g.id, name: g.name }));
+    return this.client.guilds.cache
+      .filter((g) => this.isGuildAllowed(g.id))
+      .map((g) => ({ id: g.id, name: g.name }));
   }
 
   async listChannels(guildId: string): Promise<DiscordChannel[]> {
+    if (!this.isGuildAllowed(guildId)) throw new Error('Guild not allowed');
     const guild = this.client.guilds.cache.get(guildId);
     if (!guild) throw new Error('Guild not found');
-    return guild.channels.cache.map(c => ({
+    return guild.channels.cache
+      .filter((c) => this.isChannelAllowed(c.id))
+      .map((c) => ({
         id: c.id,
         guildId: guild.id,
         name: c.name,
         type: c.type.toString(),
-    }));
+      }));
   }
 
   async readMessages(channelId: string, limit: number, before?: string, after?: string): Promise<DiscordMessage[]> {
-    const channel = this.client.channels.cache.get(channelId);
-    if (!channel || !channel.isTextBased()) throw new Error('Invalid channel');
-    
-    const fetched = await (channel as TextChannel).messages.fetch({ limit: 100 });
-    let filtered = fetched.filter(m => {
-        if (before && m.createdAt.toISOString() >= before) return false;
-        if (after && m.createdAt.toISOString() <= after) return false;
-        return true;
-    });
+    const channel = await this.resolveChannel(channelId);
 
-    return Array.from(filtered.values()).slice(-limit).map(m => ({
-        id: m.id,
-        channelId: m.channelId,
-        guildId: m.guildId ?? undefined,
-        authorId: m.author.id,
-        authorName: m.author.username,
-        content: m.content,
-        timestamp: m.createdAt.toISOString(),
-        reactions: [],
-    }));
+    // Discord REST returns at most 100 messages per request; fetch the max
+    // page, apply timestamp filters client-side, then trim to `limit`.
+    const fetched = await channel.messages.fetch({ limit: 100 });
+    const filtered = Array.from(fetched.values())
+      .filter((m) => !before || m.createdAt.toISOString() < before)
+      .filter((m) => !after || m.createdAt.toISOString() > after)
+      .sort((a, b) => +a.createdAt - +b.createdAt);
+
+    return filtered.slice(-limit).map((m) => this.toDiscordMessage(m));
   }
 
-  async sendMessage(channelId: string, content: string, replyTo?: string): Promise<DiscordMessage> {
-    const channel = this.client.channels.cache.get(channelId);
-    if (!channel || !channel.isTextBased()) throw new Error('Invalid channel');
-    
-    let finalContent = content;
-    if (replyTo) {
-        finalContent = `<@${replyTo}> ${content}`;
+  async getMessage(channelId: string, messageId: string): Promise<DiscordMessage> {
+    const channel = await this.resolveChannel(channelId);
+    const message = await channel.messages.fetch(messageId);
+    return this.toDiscordMessage(message);
+  }
+
+  async sendMessage(channelId: string, content: string, replyToMessageId?: string): Promise<DiscordMessage> {
+    const channel = await this.resolveChannel(channelId);
+
+    const options: MessageCreateOptions = {};
+    if (replyToMessageId) {
+      options.reply = { messageReference: replyToMessageId };
     }
 
-    const message = await (channel as TextChannel).send(finalContent);
-
-    return {
-        id: message.id,
-        channelId: message.channelId,
-        guildId: message.guildId ?? undefined,
-        authorId: message.author.id,
-        authorName: message.author.username,
-        content: message.content,
-        timestamp: message.createdAt.toISOString(),
-        reactions: [],
-    };
+    const message = await channel.send({ content, ...options });
+    return this.toDiscordMessage(message);
   }
 
-  async editMessage(messageId: string, content: string): Promise<DiscordMessage> {
-    const message = await this.client.channels.cache.find(c => c.isTextBased())?.messages.fetch(messageId);
-    if (!message) throw new Error('Message not found');
-    if (message.author.id !== this.client.user?.id) throw new Error('Cannot edit others messages');
-    
-    await message.edit(content);
-    return {
-        id: message.id,
-        channelId: message.channelId,
-        guildId: message.guildId ?? undefined,
-        authorId: message.author.id,
-        authorName: message.author.username,
-        content: message.content,
-        timestamp: message.createdAt.toISOString(),
-        reactions: [],
-    };
+  async editMessage(channelId: string, messageId: string, content: string): Promise<DiscordMessage> {
+    const channel = await this.resolveChannel(channelId);
+    const message = await channel.messages.fetch(messageId);
+    if (message.author.id !== this.client.user?.id) throw new Error('Cannot edit messages from other authors');
+
+    const edited = await message.edit(content);
+    return this.toDiscordMessage(edited as Message);
   }
 
-  async deleteMessage(messageId: string): Promise<void> {
-    const message = await this.client.channels.cache.find(c => c.isTextBased())?.messages.fetch(messageId);
-    if (!message) throw new Error('Message not found');
-    if (message.author.id !== this.client.user?.id) throw new Error('Cannot delete others messages');
-    
+  async deleteMessage(channelId: string, messageId: string): Promise<void> {
+    const channel = await this.resolveChannel(channelId);
+    const message = await channel.messages.fetch(messageId);
+    if (message.author.id !== this.client.user?.id) throw new Error('Cannot delete messages from other authors');
+
     await message.delete();
   }
 
   async addReaction(channelId: string, messageId: string, emoji: string): Promise<void> {
-    const channel = this.client.channels.cache.get(channelId);
-    if (!channel || !channel.isTextBased()) throw new Error('Invalid channel');
-    const message = await (channel as TextChannel).messages.fetch(messageId);
+    const channel = await this.resolveChannel(channelId);
+    const message = await channel.messages.fetch(messageId);
     await message.react(emoji);
   }
 
   async removeReaction(channelId: string, messageId: string, emoji: string): Promise<void> {
-    const channel = this.client.channels.cache.get(channelId);
-    if (!channel || !channel.isTextBased()) throw new Error('Invalid channel');
-    const message = await (channel as TextChannel).messages.fetch(messageId);
-    const reaction = message.reactions.cache.find(r => r.emoji.name === emoji);
-    if (reaction) {
-        await reaction.users.remove(this.client.user?.id!);
-    }
+    const me = this.client.user;
+    if (!me) throw new Error('Bot is not ready');
+
+    const channel = await this.resolveChannel(channelId);
+    const message = await channel.messages.fetch(messageId);
+
+    // Support unicode emojis by name and custom emojis by "name:id" or raw id.
+    const reaction = message.reactions.cache.find(
+      (r) =>
+        r.emoji.name === emoji ||
+        r.emoji.id === emoji ||
+        (r.emoji.id !== null && emoji === `${r.emoji.name}:${r.emoji.id}`),
+    );
+    if (!reaction) throw new Error('Reaction not found on message');
+
+    await reaction.users.remove(me.id);
   }
 
   async getUser(userId: string): Promise<DiscordUser> {
     const user = await this.client.users.fetch(userId);
     return {
-        id: user.id,
-        username: user.username,
-        displayName: user.username,
+      id: user.id,
+      username: user.username,
+      displayName: user.globalName ?? user.username,
     };
   }
 
   async listMembers(guildId: string): Promise<DiscordMember[]> {
+    if (!this.isGuildAllowed(guildId)) throw new Error('Guild not allowed');
     const guild = this.client.guilds.cache.get(guildId);
     if (!guild) throw new Error('Guild not found');
     const members = await guild.members.fetch();
-    return Array.from(members.values()).map(m => ({
-        id: m.id,
-        guildId: guild.id,
-        username: m.user.username,
-        displayName: m.displayName || m.user.username,
+    return Array.from(members.values()).map((m) => ({
+      id: m.id,
+      guildId: guild.id,
+      username: m.user.username,
+      displayName: m.displayName || m.user.username,
     }));
   }
 
@@ -358,21 +436,24 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
     const user = await this.client.users.fetch(userId);
     const dmChannel = await user.createDM();
     const message = await dmChannel.send(content);
-    return {
-        id: message.id,
-        channelId: dmChannel.id,
-        guildId: undefined,
-        authorId: message.author.id,
-        authorName: message.author.username,
-        content: message.content,
-        timestamp: message.createdAt.toISOString(),
-        reactions: [],
-    };
+    return this.toDiscordMessage(message);
   }
 
   async startTyping(channelId: string): Promise<void> {
-    const channel = this.client.channels.cache.get(channelId);
-    if (!channel || !channel.isTextBased()) throw new Error('Invalid channel');
-    await (channel as TextChannel).sendTyping();
+    const channel = await this.resolveChannel(channelId);
+    await channel.sendTyping();
+  }
+
+  async getTypingUsers(channelId: string): Promise<DiscordTypingUser[]> {
+    const now = Date.now();
+    const users = this.typingUsers.get(channelId);
+    if (!users) return [];
+    for (const [userId, entry] of users) {
+      if (entry.expires < now) users.delete(userId);
+    }
+    return Array.from(users.entries()).map(([userId, entry]) => ({
+      userId,
+      username: entry.username,
+    }));
   }
 }

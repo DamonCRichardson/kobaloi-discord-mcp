@@ -1,36 +1,58 @@
+import * as dotenv from "dotenv";
+
+// Load environment before anything reads process.env.
+dotenv.config();
+
 import { RealDiscordSource } from "./discord/real.js";
 import { MockDiscordSource } from "./discord/mock.js";
+import { DiscordSource } from "./discord/interface.js";
 import { DiscordMcpServer } from "./mcp/server.js";
+
+function parsePort(args: string[]): number {
+  const portIdx = args.indexOf("--port");
+  if (portIdx === -1) return 3333;
+  const port = parseInt(args[portIdx + 1], 10);
+  if (Number.isNaN(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid port: ${args[portIdx + 1]}`);
+  }
+  return port;
+}
 
 async function main() {
   const isMock = process.env.MOCK === "1";
-  let discord;
 
-  if (isMock) {
-    console.error("[System] Running in MOCK mode");
-    discord = new MockDiscordSource();
-  } else {
-    console.error("[System] Running in REAL mode");
-    discord = new RealDiscordSource();
-  }
+  const discord: DiscordSource = isMock ? new MockDiscordSource() : new RealDiscordSource();
 
   try {
+    console.error(`[System] Running in ${isMock ? "MOCK" : "REAL"} mode`);
     await discord.login();
+
     const server = new DiscordMcpServer(discord, isMock);
-    
+
     const args = process.argv.slice(2);
-    const httpIdx = args.indexOf('--http');
-    
-    if (httpIdx !== -1) {
-        const portIdx = args.indexOf('--port');
-        const port = portIdx !== -1 ? parseInt(args[portIdx + 1], 10) : 3333;
-        console.error(`[System] Running in HTTP mode on port ${port}`);
-        await server.createHttpServer(port);
+    if (args.includes("--http")) {
+      const port = parsePort(args);
+      await server.createHttpServer(port);
     } else {
-        await server.createStdioServer();
+      await server.createStdioServer();
     }
-  } catch (error) {
-    console.error("[System] Failed to start server:", error);
+
+    let shuttingDown = false;
+    const shutdown = async (signal: string) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      console.error(`[System] ${signal} received, shutting down...`);
+      try {
+        await discord.logout();
+      } catch (error: any) {
+        console.error(`[System] Error during logout: ${error.message}`);
+      }
+      process.exit(0);
+    };
+    process.on("SIGINT", () => void shutdown("SIGINT"));
+    process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  } catch (error: any) {
+    console.error("[System] Failed to start server:", error.message);
     process.exit(1);
   }
 }

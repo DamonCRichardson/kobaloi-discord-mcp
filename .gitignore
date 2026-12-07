@@ -1,2 +1,5 @@
-DISCORD_BOT_TOKEN.txt
+node_modules/
+dist/
+coverage/
 .env
+*.log

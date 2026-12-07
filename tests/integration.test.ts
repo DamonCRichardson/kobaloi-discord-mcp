@@ -3,7 +3,17 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import * as path from 'path';
+
+/** Poll a condition until true, failing after a timeout (avoids fixed sleeps). */
+async function waitFor(check: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) {
+      throw new Error('Timed out waiting for expected notification');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
 
 describe('Integration Test', () => {
   let client: Client;
@@ -11,8 +21,8 @@ describe('Integration Test', () => {
 
   beforeAll(async () => {
     transport = new StdioClientTransport({
-      command: 'npm',
-      args: ['run', 'start:mock'],
+      command: 'node',
+      args: ['dist/index.js'],
       env: { ...process.env, MOCK: '1' }
     });
 
@@ -55,9 +65,6 @@ describe('Integration Test', () => {
     await client.subscribeResource({ uri: `discord://channel/${channelId}/latest` });
     await client.subscribeResource({ uri: 'notifications/discord/event' });
 
-    // Wait a bit for subscriptions to settle
-    await new Promise(resolve => setTimeout(resolve, 500));
-
     // Inject a message using the mock tool
     const result = await client.callTool({
       name: 'mock_post_message',
@@ -72,10 +79,7 @@ describe('Integration Test', () => {
     expect(result.isError).toBeFalsy();
 
     // Wait for notifications to arrive
-    await new Promise(resolve => setTimeout(resolve, 1000));
-
-    expect(notifications).toContain('updated');
-    expect(notifications).toContain('event');
+    await waitFor(() => notifications.includes('updated') && notifications.includes('event'));
 
     // Check if resource read returns the new message
     const resource = await client.readResource({ uri: `discord://channel/${channelId}/messages` });
