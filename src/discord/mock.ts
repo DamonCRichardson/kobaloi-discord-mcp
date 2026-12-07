@@ -18,9 +18,12 @@ export class MockDiscordSource extends EventEmitter implements DiscordSource {
     { id: 'guild-2', name: 'Mock Guild 2' },
   ];
   private channels: DiscordChannel[] = [
-    { id: 'channel-1', guildId: 'guild-1', name: 'general', type: 'text' },
-    { id: 'channel-2', guildId: 'guild-1', name: 'random', type: 'text' },
-    { id: 'channel-3', guildId: 'guild-2', name: 'bot-commands', type: 'text' },
+    // Channel type uses Discord's numeric encoding as a string ("0" = text),
+    // matching what RealDiscordSource.listChannels returns.
+    { id: 'channel-1', guildId: 'guild-1', name: 'general', type: '0' },
+    { id: 'channel-2', guildId: 'guild-1', name: 'random', type: '0' },
+    { id: 'channel-3', guildId: 'guild-2', name: 'bot-commands', type: '0' },
+    { id: 'channel-4', guildId: 'guild-2', name: 'voice-lounge', type: '2' },
   ];
   private messages: DiscordMessage[] = [
     {

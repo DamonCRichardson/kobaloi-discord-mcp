@@ -26,6 +26,11 @@ const SERVER_VERSION = "1.0.0";
 const HTTP_PATH = "/mcp";
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
+/** Parse a comma-separated env allowlist; empty/undefined means "allow all". */
+function parseEnvList(value?: string): string[] {
+  return value ? value.split(",").map((s) => s.trim()).filter(Boolean) : [];
+}
+
 export class DiscordMcpServer {
   private discord: DiscordSource;
   private registry: SubscriptionRegistry;
@@ -491,11 +496,38 @@ export class DiscordMcpServer {
   // ---------------------------------------------------------------- resources
 
   private registerResourceHandlers(server: Server, sessionId: string) {
-    server.setRequestHandler(ListResourcesRequestSchema, async () => ({
-      resources: [
+    server.setRequestHandler(ListResourcesRequestSchema, async () => {
+      const resources: Array<{ uri: string; name: string; mimeType?: string }> = [
         { uri: "discord://guilds", name: "List of guilds" },
-      ],
-    }));
+      ];
+      // Enumerate concrete channel resources so spec-conformant clients can
+      // subscribe to them (resources/subscribe takes concrete URIs, not
+      // templates). Channel/message events then reach those subscribers as
+      // notifications/resources/updated. Honors the same ALLOWED_* env
+      // restrictions the event pipeline applies, so the list never advertises
+      // resources whose events would be filtered out.
+      try {
+        const allowedChannels = parseEnvList(process.env.ALLOWED_CHANNEL_IDS);
+        const allowedGuilds = parseEnvList(process.env.ALLOWED_GUILD_IDS);
+        const guilds = await this.discord.listGuilds();
+        for (const guild of guilds) {
+          if (allowedGuilds.length > 0 && !allowedGuilds.includes(guild.id)) continue;
+          const channels = await this.discord.listChannels(guild.id);
+          for (const channel of channels) {
+            if (channel.type !== "0") continue; // text channels only
+            if (allowedChannels.length > 0 && !allowedChannels.includes(channel.id)) continue;
+            resources.push({
+              uri: `discord://channel/${channel.id}/messages`,
+              name: `#${channel.name} messages`,
+            });
+          }
+        }
+      } catch {
+        // Best effort: a listing failure must not break resources/list;
+        // the static guilds resource still works.
+      }
+      return { resources };
+    });
 
     server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({
       resourceTemplates: [
