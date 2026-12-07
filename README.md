@@ -56,10 +56,11 @@ A Model Context Protocol (MCP) server that integrates with Discord. It allows LL
    Create a `.env` file in the root directory:
    ```env
    DISCORD_TOKEN=your_bot_token_here
-   # Optional: restrict the bot to specific guilds / channels (comma-separated).
-   # Empty means "allow everything".
+   # Optional: restrict the bot to specific guilds / channels / DM users
+   # (comma-separated). Empty means "allow everything".
    ALLOWED_GUILD_IDS=
    ALLOWED_CHANNEL_IDS=
+   ALLOWED_DM_USERS=
    # Set to 0 to disable the custom notifications/discord/event feed.
    EVENT_PAYLOADS=1
    ```
@@ -107,6 +108,12 @@ The server supports:
 Run unit and integration tests:
 ```bash
 npm test
+```
+
+### Linting
+
+```bash
+npm run lint
 ```
 
 ### Smoke Testing

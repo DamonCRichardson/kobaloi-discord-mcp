@@ -45,7 +45,7 @@ describe('Integration Test', () => {
     const notifications: string[] = [];
 
     // Listen for notifications
-    client.setNotificationHandler(ResourceUpdatedNotificationSchema, (notification: any) => {
+    client.setNotificationHandler(ResourceUpdatedNotificationSchema, (notification) => {
       if (notification.params.uri === `discord://channel/${channelId}/latest`) {
         notifications.push('updated');
       }
@@ -56,7 +56,7 @@ describe('Integration Test', () => {
         method: z.literal('notifications/discord/event'),
         params: z.any()
       }),
-      (notification: any) => {
+      () => {
         notifications.push('event');
       }
     );

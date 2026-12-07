@@ -7,6 +7,7 @@ import { RealDiscordSource } from "./discord/real.js";
 import { MockDiscordSource } from "./discord/mock.js";
 import { DiscordSource } from "./discord/interface.js";
 import { DiscordMcpServer } from "./mcp/server.js";
+import { errorMessage } from "./utils.js";
 
 function parsePort(args: string[]): number {
   const portIdx = args.indexOf("--port");
@@ -44,15 +45,15 @@ async function main() {
       console.error(`[System] ${signal} received, shutting down...`);
       try {
         await discord.logout();
-      } catch (error: any) {
-        console.error(`[System] Error during logout: ${error.message}`);
+      } catch (error) {
+        console.error(`[System] Error during logout: ${errorMessage(error)}`);
       }
       process.exit(0);
     };
     process.on("SIGINT", () => void shutdown("SIGINT"));
     process.on("SIGTERM", () => void shutdown("SIGTERM"));
-  } catch (error: any) {
-    console.error("[System] Failed to start server:", error.message);
+  } catch (error) {
+    console.error("[System] Failed to start server:", errorMessage(error));
     process.exit(1);
   }
 }

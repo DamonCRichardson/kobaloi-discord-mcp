@@ -16,6 +16,7 @@ import {
   DiscordTypingUser,
   DiscordEventPayload,
 } from './interface.js';
+import { errorMessage } from '../utils.js';
 
 /** How long a typing indicator is considered active (Discord indicators last ~10s max). */
 const TYPING_TTL_MS = 10_000;
@@ -25,6 +26,7 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
   private token: string;
   private allowedGuildIds: string[];
   private allowedChannelIds: string[];
+  private allowedDmUserIds: string[];
   /** channelId -> (userId -> expiry timestamp) */
   private typingUsers = new Map<string, Map<string, { username?: string; expires: number }>>();
 
@@ -34,6 +36,7 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
     this.token = token.trim();
     this.allowedGuildIds = this.parseList(process.env.ALLOWED_GUILD_IDS);
     this.allowedChannelIds = this.parseList(process.env.ALLOWED_CHANNEL_IDS);
+    this.allowedDmUserIds = this.parseList(process.env.ALLOWED_DM_USERS);
 
     this.client = new Client({
       intents: [
@@ -62,6 +65,14 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
     return this.allowedChannelIds.length === 0 || this.allowedChannelIds.includes(channelId);
   }
 
+  /**
+   * DM allowlist: empty means "allow DMs with anyone". When set, only these
+   * user ids may be DM'd (sendDM) and only their DM events are forwarded.
+   */
+  private isDmUserAllowed(userId: string): boolean {
+    return this.allowedDmUserIds.length === 0 || this.allowedDmUserIds.includes(userId);
+  }
+
   /** Channel events may deliver DM channels, which have no guildId. */
   private guildIdOf(channel: unknown): string | null {
     if (channel && typeof channel === 'object' && 'guildId' in channel) {
@@ -74,7 +85,11 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
   private setupEventListeners() {
     this.client.on('messageCreate', (message) => {
       if (message.author.bot) return;
-      if (message.guildId && !this.isGuildAllowed(message.guildId)) return;
+      if (message.guildId) {
+        if (!this.isGuildAllowed(message.guildId)) return;
+      } else if (!this.isDmUserAllowed(message.author.id)) {
+        return;
+      }
       if (!this.isChannelAllowed(message.channelId)) return;
       this.emit('messageCreate', {
         type: 'messageCreate',
@@ -90,7 +105,11 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
 
     this.client.on('messageUpdate', (_oldMessage, newMessage) => {
       if (newMessage.partial || !newMessage.author || newMessage.author.bot) return;
-      if (newMessage.guildId && !this.isGuildAllowed(newMessage.guildId)) return;
+      if (newMessage.guildId) {
+        if (!this.isGuildAllowed(newMessage.guildId)) return;
+      } else if (!this.isDmUserAllowed(newMessage.author.id)) {
+        return;
+      }
       if (!this.isChannelAllowed(newMessage.channelId)) return;
       this.emit('messageUpdate', {
         type: 'messageUpdate',
@@ -104,7 +123,11 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
 
     this.client.on('messageDelete', (message) => {
       if (message.partial || !message.author || message.author.bot) return;
-      if (message.guildId && !this.isGuildAllowed(message.guildId)) return;
+      if (message.guildId) {
+        if (!this.isGuildAllowed(message.guildId)) return;
+      } else if (!this.isDmUserAllowed(message.author.id)) {
+        return;
+      }
       if (!this.isChannelAllowed(message.channelId)) return;
       this.emit('messageDelete', {
         type: 'messageDelete',
@@ -132,7 +155,11 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
       const message = reaction.message;
       if (message.partial || !message.author || message.author.bot) return;
       if (user.bot) return;
-      if (message.guildId && !this.isGuildAllowed(message.guildId)) return;
+      if (message.guildId) {
+        if (!this.isGuildAllowed(message.guildId)) return;
+      } else if (!this.isDmUserAllowed(user.id)) {
+        return;
+      }
       this.emit('messageReactionAdd', {
         type: 'messageReactionAdd',
         channelId: message.channelId,
@@ -148,7 +175,11 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
       const message = reaction.message;
       if (message.partial || !message.author || message.author.bot) return;
       if (user.bot) return;
-      if (message.guildId && !this.isGuildAllowed(message.guildId)) return;
+      if (message.guildId) {
+        if (!this.isGuildAllowed(message.guildId)) return;
+      } else if (!this.isDmUserAllowed(user.id)) {
+        return;
+      }
       this.emit('messageReactionRemove', {
         type: 'messageReactionRemove',
         channelId: message.channelId,
@@ -165,7 +196,11 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
       const channel = typing.channel;
       if (!this.isChannelAllowed(channel.id)) return;
       const guildId = typing.guild?.id;
-      if (guildId && !this.isGuildAllowed(guildId)) return;
+      if (guildId) {
+        if (!this.isGuildAllowed(guildId)) return;
+      } else if (!this.isDmUserAllowed(typing.user.id)) {
+        return;
+      }
 
       const now = Date.now();
       let users = this.typingUsers.get(channel.id);
@@ -272,8 +307,8 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
     }
     try {
       await this.client.login(this.token);
-    } catch (error: any) {
-      console.error(`[RealDiscord] Login failed: ${error.message}`);
+    } catch (error) {
+      console.error(`[RealDiscord] Login failed: ${errorMessage(error)}`);
       throw error;
     }
   }
@@ -297,6 +332,11 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
     }
     if (!channel || !channel.isTextBased()) throw new Error('Invalid channel');
     if (!this.isChannelAllowed(channel.id)) throw new Error('Channel not allowed');
+    // For DM channels, enforce the DM user allowlist against the recipient.
+    if ('recipient' in channel) {
+      const recipient = (channel as { recipient: { id: string } }).recipient;
+      if (!this.isDmUserAllowed(recipient.id)) throw new Error('DM user not allowed');
+    }
     return channel as TextChannel;
   }
 
@@ -433,6 +473,7 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
   }
 
   async sendDM(userId: string, content: string): Promise<DiscordMessage> {
+    if (!this.isDmUserAllowed(userId)) throw new Error('DM user not allowed');
     const user = await this.client.users.fetch(userId);
     const dmChannel = await user.createDM();
     const message = await dmChannel.send(content);

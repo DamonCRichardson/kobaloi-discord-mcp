@@ -15,6 +15,7 @@ import {
   DiscordEventPayload,
 } from "../discord/interface.js";
 import { SubscriptionRegistry } from "./registry.js";
+import { errorMessage } from "../utils.js";
 import { z } from "zod";
 import * as http from "http";
 import type { IncomingMessage, ServerResponse } from "http";
@@ -80,9 +81,12 @@ export class DiscordMcpServer {
     const server = this.servers.get(sessionId);
     if (!server) return;
     try {
+      // The SDK's Notification union does not include our custom
+      // "notifications/discord/event" method, so a narrow cast is required.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       await server.notification(notification as any);
-    } catch (error: any) {
-      console.error(`[MCP] Failed to notify session ${sessionId}: ${error.message}`);
+    } catch (error) {
+      console.error(`[MCP] Failed to notify session ${sessionId}: ${errorMessage(error)}`);
     }
   }
 
@@ -90,8 +94,8 @@ export class DiscordMcpServer {
 
   private setupDiscordListeners() {
     const forward = (event: DiscordEventPayload) => {
-      this.handleDiscordEvent(event).catch((error: any) => {
-        console.error(`[MCP] Error handling Discord event: ${error.message}`);
+      this.handleDiscordEvent(event).catch((error) => {
+        console.error(`[MCP] Error handling Discord event: ${errorMessage(error)}`);
       });
     };
 
@@ -475,10 +479,10 @@ export class DiscordMcpServer {
           default:
             throw new Error(`Unknown tool: ${name}`);
         }
-      } catch (error: any) {
+      } catch (error) {
         return {
           isError: true,
-          content: [{ type: "text", text: error.message }],
+          content: [{ type: "text", text: errorMessage(error) }],
         };
       }
     });
@@ -597,8 +601,8 @@ export class DiscordMcpServer {
     const transports = new Map<string, StreamableHTTPServerTransport>();
 
     const httpServer = http.createServer((req, res) => {
-      this.handleHttpRequest(req, res, transports).catch((error: any) => {
-        console.error(`[HTTP] Request failed: ${error.message}`);
+      this.handleHttpRequest(req, res, transports).catch((error) => {
+        console.error(`[HTTP] Request failed: ${errorMessage(error)}`);
         if (!res.headersSent) {
           res.writeHead(500, { "Content-Type": "application/json" });
         }
