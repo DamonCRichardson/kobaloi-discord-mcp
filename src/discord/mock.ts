@@ -69,6 +69,10 @@ export class MockDiscordSource extends EventEmitter implements DiscordSource {
     return this.channels.filter((c) => c.guildId === guildId);
   }
 
+  async getChannelName(channelId: string): Promise<string | undefined> {
+    return this.channels.find((c) => c.id === channelId)?.name;
+  }
+
   async readMessages(channelId: string, limit: number, before?: string, after?: string): Promise<DiscordMessage[]> {
     let filtered = this.messages.filter((m) => m.channelId === channelId);
     if (before) {

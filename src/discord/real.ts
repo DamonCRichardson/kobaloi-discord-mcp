@@ -376,6 +376,21 @@ export class RealDiscordSource extends EventEmitter implements DiscordSource {
       }));
   }
 
+  /**
+   * Channel display name for resource labeling. Reuses resolveChannel so the
+   * allowlists apply here too; DM channels have no name, and any resolution
+   * failure (unknown/forbidden channel) yields undefined rather than a throw.
+   */
+  async getChannelName(channelId: string): Promise<string | undefined> {
+    try {
+      const channel = await this.resolveChannel(channelId);
+      const name = (channel as { name?: unknown }).name;
+      return typeof name === 'string' ? name : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   async readMessages(channelId: string, limit: number, before?: string, after?: string): Promise<DiscordMessage[]> {
     const channel = await this.resolveChannel(channelId);
 

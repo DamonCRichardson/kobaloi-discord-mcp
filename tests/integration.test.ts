@@ -42,13 +42,12 @@ describe('Integration Test', () => {
 
   it('should notify on new messages', async () => {
     const channelId = 'channel-1';
-    const notifications: string[] = [];
+    const notifiedUris: string[] = [];
+    const events: string[] = [];
 
     // Listen for notifications
     client.setNotificationHandler(ResourceUpdatedNotificationSchema, (notification) => {
-      if (notification.params.uri === `discord://channel/${channelId}/latest`) {
-        notifications.push('updated');
-      }
+      notifiedUris.push(notification.params.uri);
     });
 
     client.setNotificationHandler(
@@ -57,12 +56,13 @@ describe('Integration Test', () => {
         params: z.any()
       }),
       () => {
-        notifications.push('event');
+        events.push('event');
       }
     );
 
     // Subscribe to the resource
     await client.subscribeResource({ uri: `discord://channel/${channelId}/latest` });
+    await client.subscribeResource({ uri: `discord://channel/${channelId}/messages` });
     await client.subscribeResource({ uri: 'notifications/discord/event' });
 
     // Inject a message using the mock tool
@@ -78,15 +78,82 @@ describe('Integration Test', () => {
 
     expect(result.isError).toBeFalsy();
 
-    // Wait for notifications to arrive
-    await waitFor(() => notifications.includes('updated') && notifications.includes('event'));
+    // Wait for notifications to arrive: bots may subscribe to either the
+    // /latest or the /messages resource, so both URIs must be notified.
+    await waitFor(() =>
+      notifiedUris.includes(`discord://channel/${channelId}/latest`) &&
+      notifiedUris.includes(`discord://channel/${channelId}/messages`) &&
+      events.includes('event')
+    );
 
     // Check if resource read returns the new message
     const resource = await client.readResource({ uri: `discord://channel/${channelId}/messages` });
-    const messages = JSON.parse(resource.contents[0].text);
-    expect(Array.isArray(messages)).toBe(true);
+    const payload = JSON.parse(resource.contents[0].text);
+    expect(payload.channelName).toBe('#general');
+    expect(Array.isArray(payload.messages)).toBe(true);
+    const messages = payload.messages;
     expect(messages.length).toBeGreaterThan(0);
     expect(messages[messages.length - 1].content).toBe('Hello from test!');
+  });
+
+  it('should return the newest message with channel and sender metadata on /latest', async () => {
+    const channelId = 'channel-2';
+    await client.callTool({
+      name: 'mock_post_message',
+      arguments: {
+        channel_id: channelId,
+        author_id: 'user-1',
+        author_name: 'Alice',
+        content: 'first message'
+      }
+    });
+    await client.callTool({
+      name: 'mock_post_message',
+      arguments: {
+        channel_id: channelId,
+        author_id: 'user-2',
+        author_name: 'Bob',
+        content: 'newest message'
+      }
+    });
+
+    const resource = await client.readResource({ uri: `discord://channel/${channelId}/latest` });
+    const payload = JSON.parse(resource.contents[0].text);
+
+    // channelName, authorName and content must lead the payload (in this
+    // order) so short reads identify channel, sender and text immediately.
+    expect(Object.keys(payload).slice(0, 3)).toEqual(['channelName', 'authorName', 'content']);
+    expect(payload.channelName).toBe('#random');
+    expect(payload.authorName).toBe('Bob');
+    expect(payload.content).toBe('newest message');
+
+    // Remaining fields follow: timestamp, id, channelId, guildId, authorId,
+    // reactions (relative order preserved).
+    const rest = Object.keys(payload).slice(3);
+    expect(rest.indexOf('timestamp')).toBeLessThan(rest.indexOf('id'));
+    expect(rest.indexOf('id')).toBeLessThan(rest.indexOf('channelId'));
+    expect(rest.indexOf('channelId')).toBeLessThan(rest.indexOf('guildId'));
+    expect(rest.indexOf('guildId')).toBeLessThan(rest.indexOf('authorId'));
+    expect(rest.indexOf('authorId')).toBeLessThan(rest.indexOf('reactions'));
+    expect(payload.timestamp).toBeTruthy();
+    expect(payload.channelId).toBe(channelId);
+    expect(payload.guildId).toBe('guild-1');
+    expect(payload.authorId).toBe('user-2');
+    expect(payload.reactions).toEqual([]);
+  });
+
+  it('should label /messages reads with the channel name', async () => {
+    const resource = await client.readResource({ uri: 'discord://channel/channel-1/messages' });
+    const payload = JSON.parse(resource.contents[0].text);
+    expect(payload.channelName).toBe('#general');
+    expect(Array.isArray(payload.messages)).toBe(true);
+    // The message data itself is unchanged.
+    expect(payload.messages[0]).toMatchObject({
+      id: 'msg-1',
+      channelId: 'channel-1',
+      authorName: 'Alice',
+      content: 'Hello from Mock!',
+    });
   });
 
   it('should list concrete channel resources so clients can subscribe', async () => {

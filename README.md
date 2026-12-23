@@ -24,14 +24,15 @@ A Model Context Protocol (MCP) server that integrates with Discord. It allows LL
   - `discord://guild/{guild_id}/info`: Guild information.
   - `discord://guild/{guild_id}/channels`: Guild channels.
   - `discord://guild/{guild_id}/members`: Guild members.
-  - `discord://channel/{channel_id}/messages`: Channel messages.
-  - `discord://channel/{channel_id}/latest`: Latest message in a channel.
+  - `discord://channel/{channel_id}/messages`: Channel messages (oldest first) as `{ channelName, messages }`. `channelName` (e.g. `#general`) leads the payload so readers always know which channel they are looking at.
+  - `discord://channel/{channel_id}/latest`: The newest message in a channel as a single object led by `channelName`, `authorName`, and `content` (in that order), followed by `timestamp`, `id`, `channelId`, `guildId`, `authorId`, and `reactions`. `null` when the channel has no messages.
   - `discord://channel/{channel_id}/typing`: Users currently typing in a channel.
   - `discord://dm/{user_id}/messages`: Direct messages with a user.
   - `discord://message/{channel_id}/{message_id}`: A single message.
 
 - **Notifications**:
   - Real-time updates for message creation, updates, deletions, reactions, and typing.
+  - Message events notify subscribers of both the channel's `messages` and `latest` resources.
   - Custom Discord events via `notifications/discord/event`.
 
 ## Prerequisites

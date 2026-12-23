@@ -495,6 +495,21 @@ export class DiscordMcpServer {
 
   // ---------------------------------------------------------------- resources
 
+  /**
+   * Discord-style display name for a channel resource (e.g. "#general"), or
+   * null when the channel cannot be resolved. Channel resource payloads lead
+   * with it so readers (and truncated wake snippets) always know which
+   * channel they are looking at without a second lookup.
+   */
+  private async channelDisplayName(channelId: string): Promise<string | null> {
+    try {
+      const name = await this.discord.getChannelName(channelId);
+      return name ? `#${name}` : null;
+    } catch {
+      return null;
+    }
+  }
+
   private registerResourceHandlers(server: Server, sessionId: string) {
     server.setRequestHandler(ListResourcesRequestSchema, async () => {
       const resources: Array<{ uri: string; name: string; mimeType?: string }> = [
@@ -572,11 +587,35 @@ export class DiscordMcpServer {
         const [, channelId, type] = channelMatch;
         if (type === "messages") {
           const messages = await this.discord.readMessages(channelId, 50);
-          return { contents: [{ uri, text: JSON.stringify(messages, null, 2) }] };
+          const channelName = await this.channelDisplayName(channelId);
+          // channelName leads so history reads identify the channel even when
+          // only the head of the payload is visible (e.g. wake snippets).
+          return {
+            contents: [{ uri, text: JSON.stringify({ channelName, messages }, null, 2) }],
+          };
         }
         if (type === "latest") {
           const messages = await this.discord.readMessages(channelId, 1);
-          return { contents: [{ uri, text: JSON.stringify(messages[0] || null, null, 2) }] };
+          const latest = messages[0];
+          if (!latest) {
+            return { contents: [{ uri, text: JSON.stringify(null, null, 2) }] };
+          }
+          const channelName = await this.channelDisplayName(channelId);
+          // Self-contained single-message payload: channelName, authorName and
+          // content come first (in this exact order) so short reads immediately
+          // show which channel, from whom, and what was said.
+          const payload = {
+            channelName,
+            authorName: latest.authorName,
+            content: latest.content,
+            timestamp: latest.timestamp,
+            id: latest.id,
+            channelId: latest.channelId,
+            guildId: latest.guildId,
+            authorId: latest.authorId,
+            reactions: latest.reactions,
+          };
+          return { contents: [{ uri, text: JSON.stringify(payload, null, 2) }] };
         }
         const typing = await this.discord.getTypingUsers(channelId);
         return { contents: [{ uri, text: JSON.stringify(typing, null, 2) }] };

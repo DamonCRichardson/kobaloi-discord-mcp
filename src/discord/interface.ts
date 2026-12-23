@@ -78,6 +78,12 @@ export interface DiscordSource extends EventEmitter {
   // Tools
   listGuilds(): Promise<DiscordGuild[]>;
   listChannels(guildId: string): Promise<DiscordChannel[]>;
+  /**
+   * Resolve a channel's display name (without any leading `#`). Returns
+   * undefined when the channel is unknown, not allowed, or has no name
+   * (e.g. DM channels). Used to label channel resources with their channel.
+   */
+  getChannelName(channelId: string): Promise<string | undefined>;
   readMessages(channelId: string, limit: number, before?: string, after?: string): Promise<DiscordMessage[]>;
   getMessage(channelId: string, messageId: string): Promise<DiscordMessage>;
   /** replyToMessageId is the id of the message being replied to (Discord message reference). */
