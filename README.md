@@ -30,6 +30,12 @@ A Model Context Protocol (MCP) server that integrates with Discord. It allows LL
   - `discord://dm/{user_id}/messages`: Direct messages with a user.
   - `discord://message/{channel_id}/{message_id}`: A single message.
 
+  `resources/list` additionally enumerates the concrete per-channel resources
+  `discord://channel/{channel_id}/messages` and `discord://channel/{channel_id}/latest`
+  for every allowed text channel (honoring `ALLOWED_GUILD_IDS` /
+  `ALLOWED_CHANNEL_IDS`), so clients can discover and subscribe to both without
+  reading the template list.
+
 - **Notifications**:
   - Real-time updates for message creation, updates, deletions, reactions, and typing.
   - Message events notify subscribers of both the channel's `messages` and `latest` resources.

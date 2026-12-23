@@ -535,6 +535,15 @@ export class DiscordMcpServer {
               uri: `discord://channel/${channel.id}/messages`,
               name: `#${channel.name} messages`,
             });
+            // Advertise the channel's /latest resource next to /messages:
+            // clients that discover resources only via resources/list would
+            // otherwise miss it and conclude it does not exist, even though
+            // resources/read and the event pipeline honor it. Same allowlist
+            // gating applies to both entries.
+            resources.push({
+              uri: `discord://channel/${channel.id}/latest`,
+              name: `#${channel.name} latest message`,
+            });
           }
         }
       } catch {

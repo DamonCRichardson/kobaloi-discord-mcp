@@ -169,9 +169,27 @@ describe('Integration Test', () => {
     expect(uris).not.toContain('discord://channel/channel-4/messages');
   });
 
+  it('should list /latest alongside /messages for every allowed channel', async () => {
+    // Clients that discover resources only via resources/list must be able to
+    // see (and subscribe to) the /latest resource, not just /messages.
+    const { resources } = await client.listResources();
+    const byUri = new Map(resources.map((r) => [r.uri, r]));
+    // Mock has three text channels across two guilds (channel-4 is voice).
+    for (const channelId of ['channel-1', 'channel-2', 'channel-3']) {
+      expect(byUri.has(`discord://channel/${channelId}/messages`)).toBe(true);
+      expect(byUri.has(`discord://channel/${channelId}/latest`)).toBe(true);
+    }
+    // The voice channel stays hidden for both entries.
+    expect(byUri.has('discord://channel/channel-4/latest')).toBe(false);
+    // The /latest label names the channel and says it is the latest message.
+    const latest = byUri.get('discord://channel/channel-1/latest');
+    expect(latest?.name).toContain('#general');
+    expect(latest?.name.toLowerCase()).toContain('latest');
+  });
+
   it('should honor ALLOWED_CHANNEL_IDS in the resource list', async () => {
     // A second server process restricted to one channel must only list that
-    // channel's resource, so clients never subscribe to filtered-out events.
+    // channel's resources, so clients never subscribe to filtered-out events.
     const restricted = new StdioClientTransport({
       command: 'node',
       args: ['dist/index.js'],
@@ -185,6 +203,10 @@ describe('Integration Test', () => {
       expect(uris).toContain('discord://channel/channel-2/messages');
       expect(uris).not.toContain('discord://channel/channel-1/messages');
       expect(uris).not.toContain('discord://channel/channel-3/messages');
+      // The allowlist gates /latest the same way as /messages.
+      expect(uris).toContain('discord://channel/channel-2/latest');
+      expect(uris).not.toContain('discord://channel/channel-1/latest');
+      expect(uris).not.toContain('discord://channel/channel-3/latest');
     } finally {
       await restrictedClient.close();
     }
