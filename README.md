@@ -135,3 +135,28 @@ npm run smoke
 ```bash
 npm run build
 ```
+
+## Agent Plugins
+
+This repository doubles as an [Agent Plugins](https://agent-plugins.org) 1.1.0
+plugin: `plugin.json` and `mcp.json` at the repository root declare the MCP
+server, and plugin clients can install it straight from this repository.
+
+Plugin clients only download the repository and run the command from
+`mcp.json` — they do not run `npm install` or a build step. That is why
+`dist/plugin/server.cjs` is committed: it is a self-contained esbuild bundle
+of `src/index.ts` with all runtime dependencies inlined, so `node
+dist/plugin/server.cjs` starts the server from the downloaded files alone.
+The bundle is an artifact, not a second codebase: after changing server code,
+run `npm run build:plugin` and commit the regenerated bundle (CI fails if the
+committed bundle is stale, and `npm run smoke:plugin` exercises the bundle
+over a real MCP handshake).
+
+Configuration is read from the environment the plugin client provides:
+`DISCORD_TOKEN` (required), plus the optional `ALLOWED_GUILD_IDS`,
+`ALLOWED_CHANNEL_IDS`, `ALLOWED_DM_USERS`, and `EVENT_PAYLOADS` settings
+described above. No credentials or secrets belong in `mcp.json`, `plugin.json`,
+or any other committed file. The client must have Node.js 20+ on its `PATH`.
+
+The standalone workflow above (`npm install`, `npm run build`, `npm start`)
+is unchanged and remains the way to run the server from a development clone.

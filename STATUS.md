@@ -14,6 +14,7 @@ The Discord MCP server is functional and supports both real and mock modes. Core
 - [x] Notification system bridging Discord gateway events to MCP.
 - [x] Integration test suite passing.
 - [x] Smoke test implementation.
+- [x] Agent Plugins 1.1.0 packaging (plugin.json + mcp.json + committed self-contained server bundle).
 
 ## Known Issues / Future Improvements
 

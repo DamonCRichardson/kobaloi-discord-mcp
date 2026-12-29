@@ -18,3 +18,10 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run smoke
+      - run: npm run smoke:plugin
+      - name: Verify committed plugin bundle is up to date
+        run: |
+          if ! git diff --exit-code -- dist/plugin; then
+            echo "dist/plugin/server.cjs is stale: run 'npm run build:plugin' and commit the regenerated bundle."
+            exit 1
+          fi

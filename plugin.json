@@ -1,0 +1,14 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "kobaloi-discord",
+  "displayName": "Kobaloi Discord",
+  "version": "1.0.0",
+  "description": "MCP server that connects agents to Discord: read channels, send and manage messages, react, list members, and subscribe to live Discord events.",
+  "repository": "https://github.com/DamonCRichardson/kobaloi-discord-mcp",
+  "license": "ISC",
+  "keywords": [
+    "mcp",
+    "discord",
+    "chat"
+  ]
+}
